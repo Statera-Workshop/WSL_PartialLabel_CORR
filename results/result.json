@@ -1,0 +1,17 @@
+{
+ "name": "wslb_corr",
+ "group": "B8",
+ "stage": "S-train",
+ "verdict": "pass",
+ "reason": "converged, above the reference",
+ "metric": "test top-1 (36 classes)",
+ "value": 0.9163,
+ "chance": 0.9045,
+ "first10_loss": 3.13113,
+ "last10_loss": 0.44844,
+ "gpu_h": 0.02,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-29 07:38",
+ "notes": "CORR (Wu et al. 2022): consistency regularisation for partial labels - per-crop label distribution restricted to the candidate set, updated each step from the geometric mean of the predictions on 3 augmented views; loss = PRODEN-style supervised term + KL consistency of each view to it (weight ramped to 1 over the first half); mean candidate set size 2.92, 4000 steps; seed 777"
+}
