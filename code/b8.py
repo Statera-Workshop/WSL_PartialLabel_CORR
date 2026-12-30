@@ -74,12 +74,35 @@ NOTES = {
                "teacher x student product maps trained with the synthetic masks (focal + L1) after half the "
                "steps; score = mean of the top 1 % segmentation probabilities",
 }
-OPEN = ("iomatch", "mtc")
+NOTES.update({
+    "safe_student": "Safe-Student (He et al. 2022) reduced: EMA teacher (0.999); energy discrepancy score "
+                    "(teacher energy of the weak view minus that of the strong view, scaled by the max-probability) "
+                    "separates unlabelled crops: below the 0.3 quantile -> treated as unseen (uniform-target CE, "
+                    "weight 0.1, 'unseen-class label distribution learning'), the rest -> teacher pseudo labels "
+                    "(>= 0.95) on the strong view",
+    "simmatchv2": "SimMatchV2 (Zheng et al. 2023) reduced: FixMatch (0.95) node-node consistency + node-edge "
+                  "consistency (similarity distribution of the strong view to an EMA labelled embedding bank "
+                  "matches the weak view's, KL, T 0.1) + label propagation (pseudo label = 0.5 p_weak + 0.5 bank "
+                  "similarity-weighted labels); feature normalisation on the 128-d embeddings",
+    "pico_plus": "PiCO+ (Wang et al. 2022) reduced: PRODEN-style candidate-restricted label weights + prototype "
+                 "contrast (EMA class prototypes 0.99 on 128-d projections, InfoNCE T 0.1 to the prototype of the "
+                 "current label) + clean-sample selection: crops whose prototype-nearest class lies outside the "
+                 "candidate set are down-weighted (0.1) - here with noisy candidate sets (true label dropped for "
+                 "10 % of the crops)",
+    "pulda": "PULDA (Jiang et al. 2023): positive risk + label distribution alignment |E_U[sigmoid(f)] - prior| "
+             "(weight 1) + entropy minimisation on U (weight 0.1); sigmoid loss",
+    "wgan_gp": "WGAN-GP (Gulrajani et al. 2017): DCGAN-style G / D (no BN in D), gradient penalty 10, 5 critic "
+               "steps per generator step, Adam 1e-4 (0, 0.9). Metric: Frechet distance in the features of a small "
+               "Crop36 classifier trained in the job (seed 777) between 2000 samples and test crops; reference: "
+               "the untrained generator's samples",
+})
+OPEN = ("iomatch", "mtc", "safe_student")
 FEAT = ("catgan", "triplegan")
 CLUS = ("depict", "jule")
 ANOM = ("anogan", "rdpp", "destseg")
 PREFIX = {"mme": "uab_", "corr": "wslb_", "depict": "unsb_", "jule": "unsb_", "nsf": "unsb_", "anogan": "unsb_",
           "rdpp": "unsb_", "destseg": "unsb_"}
+PREFIX.update({"pico_plus": "wslb_", "pulda": "wslb_", "wgan_gp": "unsb_"})
 
 
 def logger(run):
@@ -197,6 +220,9 @@ def run_open(m, a, run, dev, rng, s):
     params = list(net.parameters()) + list(proj.parameters()) + list(ood.parameters())
     opt = torch.optim.SGD(params, 0.03, momentum=0.9, nesterov=True, weight_decay=5e-4)
     keep_u = torch.ones(len(xu), dtype=torch.bool, device=dev)
+    if m == "safe_student":
+        import copy
+        teacher = copy.deepcopy(net)
     lg = logger(run)
     step = 0
     for step in range(a.steps):
@@ -224,7 +250,23 @@ def run_open(m, a, run, dev, rng, s):
             pw = F.softmax(net.head(hw), 1)
             conf, yh = pw.max(1)
             mask = (conf >= 0.95).float()
-        if m == "iomatch":
+        if m == "safe_student":
+            with torch.no_grad():
+                teacher.eval()
+                tw = teacher(weak_img(xu[j]))[0]
+                ts = teacher(strong_img(xu[j]))[0]
+                teacher.train()
+                ed = (torch.logsumexp(tw, 1) - torch.logsumexp(ts, 1)).abs() * F.softmax(tw, 1).max(1).values
+                ed = -ed + torch.logsumexp(tw, 1)                       # high = in-distribution
+                thr = torch.quantile(ed, 0.3)
+                ind = (ed >= thr).float()
+                pt = F.softmax(tw, 1)
+                tconf, tlab = pt.max(1)
+            ls_ = net.head(hs)
+            lu = (F.cross_entropy(ls_, tlab, reduction="none") * (tconf >= 0.95).float() * ind).mean()
+            unif = -(F.log_softmax(ls_, 1).mean(1) * (1 - ind)).mean()
+            loss = loss + 0.1 * unif
+        elif m == "iomatch":
             ol = net.ova(hl).view(-1, 2, K)
             po = F.softmax(ol, 1)
             oh = F.one_hot(yl[i], K).float()
@@ -246,6 +288,9 @@ def run_open(m, a, run, dev, rng, s):
         opt.zero_grad()
         loss.backward()
         opt.step()
+        if m == "safe_student":
+            from sslkit import ema
+            ema(teacher, net, 0.999)
         lg(step, loss)
         if run.out_of_time():
             break
@@ -255,6 +300,250 @@ def run_open(m, a, run, dev, rng, s):
         extra += f"; final kept unlabelled {float(keep_u.float().mean()):.3f} (unseen among excluded " \
                  f"{float((~u_seen[~keep_u]).float().mean()) if (~keep_u).any() else 0:.3f})"
     return acc_of(net, xt, yt), ref, "closed-set test top-1 (30 seen classes)", extra
+
+
+# ================================================================== SimMatchV2
+def run_simmatchv2(a, run, dev, rng, s):
+    data, _ = common.load_crops(dev)
+    xtr, ytr = data["train"]
+    xte, yte = data["test"]
+    lab = np.random.default_rng(777).choice(len(xtr), len(xtr) // 10, replace=False)
+    xl, yl = xtr[lab], ytr[lab]
+    xu = xtr[np.setdiff1d(np.arange(len(xtr)), lab)]
+    ref_net = supervised_cls(xl, yl, 36, a.steps, a.bs, dev, np.random.default_rng(s + 1))
+    ref = acc_of(ref_net, xte, yte)
+    del ref_net
+    net = ClsNet(36).to(dev)
+    proj = nn.Sequential(nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 64)).to(dev)
+    opt = torch.optim.SGD(list(net.parameters()) + list(proj.parameters()), 0.03, momentum=0.9, nesterov=True,
+                          weight_decay=5e-4)
+    bank = F.normalize(torch.randn(len(xl), 64, device=dev), dim=1)
+    bank_y = F.one_hot(yl, 36).float()
+    lg = logger(run)
+    step = 0
+    for step in range(a.steps):
+        i = torch.from_numpy(rng.choice(len(xl), a.bs)).to(dev)
+        j = torch.from_numpy(rng.choice(len(xu), a.bs * 4)).to(dev)
+        hl = net.f(weak_img(xl[i]))
+        zl = F.normalize(proj(hl), dim=1)
+        loss = F.cross_entropy(net.head(hl), yl[i])
+        hw, hs = net.f(weak_img(xu[j])), net.f(strong_img(xu[j]))
+        zs = F.normalize(proj(hs), dim=1)
+        with torch.no_grad():
+            pw = F.softmax(net.head(hw), 1)
+            zw = F.normalize(proj(hw), dim=1)
+            qw = F.softmax(zw @ bank.T / 0.1, 1)
+            prop = qw @ bank_y
+            pl = 0.5 * pw + 0.5 * prop
+            conf, yh = pl.max(1)
+        ls_ = (F.cross_entropy(net.head(hs), yh, reduction="none") * (conf >= 0.95).float()).mean()
+        ne = F.kl_div(F.log_softmax(zs @ bank.T / 0.1, 1), qw, reduction="batchmean")
+        loss = loss + ls_ + ne
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            bank[i] = F.normalize(0.7 * bank[i] + 0.3 * zl.detach(), dim=1)
+        lg(step, loss)
+        if run.out_of_time():
+            break
+    return acc_of(net, xte, yte), ref, "test top-1 (36 classes)", f"; {len(xl)} labelled, {step + 1} steps"
+
+
+# ================================================================== PiCO+ / PULDA
+def run_pico_plus(a, run, dev, rng, s):
+    data, _ = common.load_crops(dev)
+    xtr, ytr = data["train"]
+    xte, yte = data["test"]
+    fix = np.random.default_rng(777)
+    cand = F.one_hot(ytr, 36).float()
+    for _ in range(2):
+        cand[torch.arange(len(ytr), device=dev), torch.from_numpy(fix.integers(0, 36, len(ytr))).to(dev)] = 1
+    drop = torch.from_numpy(fix.random(len(ytr)) < 0.1).to(dev)                  # noisy partial labels
+    cand[drop, ytr[drop]] = 0
+    cand[drop, torch.from_numpy(fix.integers(0, 36, int(drop.sum()))).to(dev)] = 1
+    cand = cand.clamp(max=1)
+    empty = cand.sum(1) == 0
+    cand[empty] = 1
+    g = np.random.default_rng(s + 1)
+    ref_net = ClsNet(36).to(dev)
+    ro = torch.optim.SGD(ref_net.parameters(), 0.02, momentum=0.9, weight_decay=5e-4)
+    for _ in range(a.steps):
+        i = torch.from_numpy(g.choice(len(xtr), a.bs)).to(dev)
+        p = F.softmax(ref_net(weak_img(xtr[i]))[0], 1)
+        loss = -torch.log((p * cand[i]).sum(1) + 1e-8).mean()
+        ro.zero_grad()
+        loss.backward()
+        ro.step()
+    ref = acc_of(ref_net, xte, yte)
+    del ref_net
+    net = ClsNet(36).to(dev)
+    proj = nn.Sequential(nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 64)).to(dev)
+    opt = torch.optim.SGD(list(net.parameters()) + list(proj.parameters()), 0.02, momentum=0.9, weight_decay=5e-4)
+    w = cand / cand.sum(1, keepdim=True)
+    protos = F.normalize(torch.randn(36, 64, device=dev), dim=1)
+    lg = logger(run)
+    step = 0
+    for step in range(a.steps):
+        i = torch.from_numpy(rng.choice(len(xtr), a.bs)).to(dev)
+        h1, h2 = net.f(weak_img(xtr[i])), net.f(strong_img(xtr[i]))
+        z1, z2 = F.normalize(proj(h1), dim=1), F.normalize(proj(h2), dim=1)
+        logp = F.log_softmax(net.head(h1), 1)
+        with torch.no_grad():
+            near = (z1 @ protos.T).argmax(1)
+            clean = cand[i].gather(1, near[:, None])[:, 0]
+            wt = torch.where(clean > 0, torch.ones_like(clean), torch.full_like(clean, 0.1))
+            lab_ = w[i].argmax(1)
+        sup = (-(w[i] * logp).sum(1) * wt).mean()
+        con = (F.cross_entropy(z2 @ protos.T / 0.1, lab_, reduction="none") * wt).mean()
+        loss = sup + 0.5 * con
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            pc = logp.exp() * cand[i]
+            w[i] = pc / pc.sum(1, keepdim=True).clamp_min(1e-8)
+            for c in lab_.unique():
+                protos[c] = F.normalize(0.99 * protos[c] + 0.01 * z1[lab_ == c].mean(0), dim=0)
+        lg(step, loss)
+        if run.out_of_time():
+            break
+    return acc_of(net, xte, yte), ref, "test top-1 (36 classes)", \
+        f"; candidate set = true + 2 random, true label dropped for {float(drop.float().mean()):.3f} of the crops " \
+        f"(reference: classifier-consistent loss on the same noisy sets), {step + 1} steps"
+
+
+def run_pulda(a, run, dev, rng, s):
+    data, meta = common.load_crops(dev)
+    xtr, ytr = data["train"]
+    xte, yte = data["test"]
+    fix = np.random.default_rng(777)
+    pos_c = int(torch.bincount(ytr).argmax())
+    pidx = np.where(ytr.cpu().numpy() == pos_c)[0]
+    lp = fix.choice(pidx, len(pidx) // 2, replace=False)
+    ul = np.setdiff1d(np.arange(len(xtr)), lp)
+    xp, xun = xtr[lp], xtr[ul]
+    prior = float((ytr[ul] == pos_c).float().mean())
+    yb = (yte == pos_c).long()
+    sig = lambda z, t: torch.sigmoid(-t * z)  # noqa: E731
+    bi = lambda g_, n, k: torch.from_numpy(g_.choice(n, k)).to(dev)  # noqa: E731
+
+    def score(net_):
+        net_.eval()
+        with torch.no_grad():
+            z = torch.cat([net_(xte[i:i + 1024])[0][:, 0] for i in range(0, len(xte), 1024)])
+        net_.train()
+        pred = z > 0
+        tp = (pred & (yb == 1)).sum().item()
+        return 2 * tp / max(1, pred.sum().item() + (yb == 1).sum().item())
+    g = np.random.default_rng(s + 1)
+    ref_net = ClsNet(1).to(dev)
+    ro = torch.optim.Adam(ref_net.parameters(), 1e-3)
+    for _ in range(a.steps):
+        zp = ref_net(weak_img(xp[bi(g, len(xp), 32)]))[0][:, 0]
+        zu = ref_net(weak_img(xun[bi(g, len(xun), 128)]))[0][:, 0]
+        loss = sig(zp, 1).mean() + sig(zu, -1).mean()
+        ro.zero_grad()
+        loss.backward()
+        ro.step()
+    ref = score(ref_net)
+    del ref_net
+    net = ClsNet(1).to(dev)
+    opt = torch.optim.Adam(net.parameters(), 1e-3)
+    lg = logger(run)
+    step = 0
+    for step in range(a.steps):
+        zp = net(weak_img(xp[bi(rng, len(xp), 32)]))[0][:, 0]
+        zu = net(weak_img(xun[bi(rng, len(xun), 128)]))[0][:, 0]
+        pu = torch.sigmoid(zu)
+        ent = -(pu * pu.clamp_min(1e-6).log() + (1 - pu) * (1 - pu).clamp_min(1e-6).log()).mean()
+        loss = prior * sig(zp, 1).mean() + (pu.mean() - prior).abs() + 0.1 * ent
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        lg(step, loss)
+        if run.out_of_time():
+            break
+    return score(net), ref, "test F1 (positive class)", \
+        f"; positive class {meta['classes'][pos_c]}, prior {prior:.3f}, {step + 1} steps"
+
+
+# ================================================================== WGAN-GP
+def run_wgan(a, run, dev, rng, s):
+    from scipy import linalg
+    data, _ = common.load_crops(dev)
+    xtr, ytr = data["train"]
+    xte = data["test"][0]
+    torch.manual_seed(777)                                                      # fixed feature network
+    c = lambda i, o: nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.BatchNorm2d(o), nn.ReLU(),  # noqa: E731
+                                   nn.MaxPool2d(2))
+    fd = nn.Sequential(c(1, 32), c(32, 64), c(64, 128), c(128, 128), nn.AdaptiveAvgPool2d(1), nn.Flatten()).to(dev)
+    fh = nn.Linear(128, 36).to(dev)
+    fo = torch.optim.Adam(list(fd.parameters()) + list(fh.parameters()), 1e-3)
+    g7 = np.random.default_rng(777)
+    for _ in range(1000):
+        i = torch.from_numpy(g7.choice(len(xtr), 128)).to(dev)
+        lf = F.cross_entropy(fh(fd(xtr[i])), ytr[i])
+        fo.zero_grad()
+        lf.backward()
+        fo.step()
+    fd.eval()
+    torch.manual_seed(s)
+
+    def feats(x):
+        with torch.no_grad():
+            return torch.cat([fd(x[k:k + 500]) for k in range(0, len(x), 500)]).double().cpu().numpy()
+
+    def frechet(a_, b_):
+        m1, m2 = a_.mean(0), b_.mean(0)
+        s1, s2 = np.cov(a_, rowvar=False), np.cov(b_, rowvar=False)
+        cm = linalg.sqrtm(s1 @ s2)
+        cm = cm[0] if isinstance(cm, tuple) else cm
+        return float(((m1 - m2) ** 2).sum() + np.trace(s1 + s2 - 2 * cm.real))
+    fte = feats(xte)
+    nz = 100
+    G = nn.Sequential(nn.ConvTranspose2d(nz, 256, 4), nn.BatchNorm2d(256), nn.ReLU(),
+                      nn.ConvTranspose2d(256, 128, 4, 2, 1), nn.BatchNorm2d(128), nn.ReLU(),
+                      nn.ConvTranspose2d(128, 64, 4, 2, 1), nn.BatchNorm2d(64), nn.ReLU(),
+                      nn.ConvTranspose2d(64, 32, 4, 2, 1), nn.BatchNorm2d(32), nn.ReLU(),
+                      nn.ConvTranspose2d(32, 1, 4, 2, 1), nn.Tanh()).to(dev)
+    D = nn.Sequential(nn.Conv2d(1, 64, 4, 2, 1), nn.LeakyReLU(0.2), nn.Conv2d(64, 128, 4, 2, 1), nn.LeakyReLU(0.2),
+                      nn.Conv2d(128, 256, 4, 2, 1), nn.LeakyReLU(0.2), nn.Conv2d(256, 1, 8)).to(dev)
+
+    def sample(n):
+        G.eval()
+        with torch.no_grad():
+            out = torch.cat([G(torch.randn(500, nz, 1, 1, device=dev)) for _ in range(n // 500)])
+        G.train()
+        return out
+    ref = frechet(feats(sample(2000)), fte)
+    og = torch.optim.Adam(G.parameters(), 1e-4, betas=(0.0, 0.9))
+    od = torch.optim.Adam(D.parameters(), 1e-4, betas=(0.0, 0.9))
+    lg = logger(run)
+    step = 0
+    for step in range(a.steps):
+        for _ in range(5):
+            x = xtr[torch.from_numpy(rng.choice(len(xtr), 64)).to(dev)]
+            fake = G(torch.randn(64, nz, 1, 1, device=dev)).detach()
+            eps = torch.rand(64, 1, 1, 1, device=dev)
+            xi = (eps * x + (1 - eps) * fake).requires_grad_(True)
+            gr = torch.autograd.grad(D(xi).sum(), xi, create_graph=True)[0]
+            gp = ((gr.flatten(1).norm(dim=1) - 1) ** 2).mean()
+            dl = D(fake).mean() - D(x).mean() + 10 * gp
+            od.zero_grad()
+            dl.backward()
+            od.step()
+        gl = -D(G(torch.randn(64, nz, 1, 1, device=dev))).mean()
+        og.zero_grad()
+        gl.backward()
+        og.step()
+        lg(step, dl.item(), gen=gl.item())
+        if run.out_of_time():
+            break
+    val = frechet(feats(sample(2000)), fte)
+    return -val, -ref, "negative Frechet distance (in-job Crop36 classifier features; higher is better)", \
+        f"; FD {val:.2f} vs untrained generator {ref:.2f}; logged loss = critic loss (Wasserstein estimate + GP); " \
+        f"{step + 1} generator steps"
 
 
 # ================================================================== MME
@@ -692,6 +981,14 @@ def main():
             val, ref, metric, extra = run_featgan(m, a, run, dev, rng, s)
         elif m in OPEN:
             val, ref, metric, extra = run_open(m, a, run, dev, rng, s)
+        elif m == "simmatchv2":
+            val, ref, metric, extra = run_simmatchv2(a, run, dev, rng, s)
+        elif m == "pico_plus":
+            val, ref, metric, extra = run_pico_plus(a, run, dev, rng, s)
+        elif m == "pulda":
+            val, ref, metric, extra = run_pulda(a, run, dev, rng, s)
+        elif m == "wgan_gp":
+            val, ref, metric, extra = run_wgan(a, run, dev, rng, s)
         elif m == "mme":
             val, ref, metric, extra = run_mme(a, run, dev, rng, s)
         elif m == "corr":
